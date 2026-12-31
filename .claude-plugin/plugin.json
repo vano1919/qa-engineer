@@ -1,0 +1,11 @@
+{
+  "name": "qa-engineer",
+  "displayName": "Personal AI QA Engineer",
+  "version": "0.1.0-vs1",
+  "description": "Local User-Scope Claude Code Plugin that turns Claude into a project-specific Senior QA Automation Engineer with isolated SQLite + Graphify project knowledge.",
+  "license": "MIT",
+  "hooks": "./hooks/hooks.json",
+  "engines": {
+    "claudeCode": ">=2.1.332"
+  }
+}
