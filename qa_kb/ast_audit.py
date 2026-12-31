@@ -4,9 +4,9 @@ Classifies every function across graphify/{detect,extract,extractors/*}.py:
 1. Non-filesystem `.parent` attributes (e.g. Tree-sitter AST `node.parent` / `scope.parent`) -> ignored.
 2. Unbounded filesystem ancestor discovery -> MUST be in WRAPPED_ANCESTOR_HELPERS.
 3. Root-bounded filesystem traversals -> ONLY allowed if AST verifies either:
-   (a) a root-boundary guard (`relative_to` / `is_relative_to` / `== root`) precedes
-       every filesystem probe in the traversal loop, OR
-   (b) a `while True:` upward-step loop breaks at `var == <root_var>` strictly BEFORE
+   (a) a root-boundary guard (`relative_to` / `is_relative_to` / explicit comparison `!= root` / `== root`)
+       controls the loop or precedes every filesystem probe in the traversal loop, OR
+   (b) a `while` upward-step loop breaks on an explicit comparison `var == <root_var>` strictly BEFORE
        executing `var = var.parent` (inclusive root bound, never reaching root.parent).
 """
 
@@ -51,6 +51,37 @@ class AncestorFinding:
     function: str
     category: str  # "WRAPPED" | "ROOT_BOUNDED" | "UNBOUNDED_VIOLATION"
     detail: str
+
+
+def _is_root_hint_expr(expr: ast.AST) -> bool:
+    return any(
+        isinstance(n, ast.Name) and any(h == n.id.lower() or h in n.id.lower() for h in ROOT_VAR_HINTS)
+        for n in ast.walk(expr)
+    )
+
+
+def _has_explicit_boundary_expr(expr: ast.AST) -> bool:
+    """True only for an actual boundary check (is_relative_to/relative_to OR explicit comparison with a root var).
+
+    Rejects bare truthiness checks like `while root:` or `if root:` that do NOT bound traversal.
+    """
+    for n in ast.walk(expr):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in BOUNDARY_GUARD_NAMES:
+            return True
+        if isinstance(n, ast.Compare):
+            valid_ops = (ast.Eq, ast.NotEq, ast.Is, ast.IsNot, ast.In, ast.NotIn, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+            if any(isinstance(op, valid_ops) for op in n.ops):
+                sides = [n.left, *n.comparators]
+                # Require at least one root-hint side AND at least one non-None comparator
+                has_root = any(_is_root_hint_expr(side) for side in sides)
+                has_non_none = sum(
+                    1
+                    for side in sides
+                    if not (isinstance(side, ast.Constant) and side.value is None)
+                ) >= 2
+                if has_root and has_non_none:
+                    return True
+    return False
 
 
 def _contains_fs_probe(node: ast.AST) -> bool:
@@ -104,24 +135,19 @@ def _is_boundary_guard_stmt(stmt: ast.stmt) -> bool:
             isinstance(n, (ast.Break, ast.Return))
             for n in ast.walk(ast.Module(body=stmt.body, type_ignores=[]))
         )
-        if has_exit:
-            for n in ast.walk(stmt.test):
-                if isinstance(n, ast.Attribute) and n.attr in BOUNDARY_GUARD_NAMES:
-                    return True
-                if isinstance(n, ast.Name) and any(h == n.id.lower() or h in n.id.lower() for h in ROOT_VAR_HINTS):
-                    return True
+        if has_exit and _has_explicit_boundary_expr(stmt.test):
+            return True
     return False
 
 
 def _loop_guards_probes(loop: ast.For | ast.While) -> bool:
     """Verify root-boundary guard controls filesystem probes (pre-probe or pre-step inclusive)."""
     if isinstance(loop, ast.While):
-        # Case 1: while-condition itself stops at root variable
-        for n in ast.walk(loop.test):
-            if isinstance(n, ast.Name) and any(h in n.id.lower() for h in ROOT_VAR_HINTS):
-                return True
+        # Case 1: while-condition itself has an explicit boundary comparison or is_relative_to check
+        if _has_explicit_boundary_expr(loop.test):
+            return True
 
-        # Case 2: inclusive `while True:` loop that breaks at `var == root_var` strictly BEFORE `var = var.parent`
+        # Case 2: inclusive `while True:` loop that breaks on `var == root_var` strictly BEFORE `var = var.parent`
         step_idx = _direct_parent_step_stmt_index(loop.body)
         if step_idx is not None:
             guard_before_step = any(

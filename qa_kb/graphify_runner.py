@@ -31,6 +31,25 @@ class SyncSummary:
     provenance: dict[str, Any]
 
 
+def _normalize_rel_path(raw: str, staging_dir: Path | None = None) -> str:
+    """Normalize a source file path to canonical POSIX relative path for exact matching."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if staging_dir is not None:
+        try:
+            p = Path(text)
+            if p.is_absolute():
+                rel = p.resolve().relative_to(staging_dir.resolve())
+                text = rel.as_posix()
+        except (OSError, ValueError):
+            pass
+    norm = text.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rstrip("/")
+
+
 def build_worker_env(
     *,
     venv_root: Path,
@@ -229,7 +248,7 @@ def sync_repository_worktree(
         worktree_graph_root=wt_graph_root,
     )
 
-    # Dirty-race guard BEFORE committing projection to SQLite SSOT
+    # Full-tree dirty-race guard BEFORE committing projection to SQLite SSOT
     dirty_files = check_dirty_race(repo_root, staging.fingerprints)
     if dirty_files:
         with conn:
@@ -264,14 +283,23 @@ def sync_repository_worktree(
             provenance=worker_out["provenance"],
         )
 
-    # Combine real worker failed_sources with any test-injected failed_sources
-    failed_sources_set = set(worker_out.get("failed_sources", []))
+    # Normalize failed_sources to canonical relative POSIX paths for exact matching
+    failed_sources_set = {
+        _normalize_rel_path(str(fs), staging.staging_dir)
+        for fs in worker_out.get("failed_sources", [])
+        if str(fs).strip()
+    }
     if simulate_failed_sources:
-        failed_sources_set.update(simulate_failed_sources)
+        failed_sources_set.update(
+            _normalize_rel_path(str(fs), staging.staging_dir)
+            for fs in simulate_failed_sources
+            if str(fs).strip()
+        )
+    failed_sources_set.discard("")
 
     # Determine which existing repo_files changed or disappeared
     prev_files = {
-        row["rel_path"]: row["content_sha256"]
+        _normalize_rel_path(row["rel_path"]): row["content_sha256"]
         for row in conn.execute(
             """
             SELECT rel_path, content_sha256 FROM repo_files
@@ -280,7 +308,7 @@ def sync_repository_worktree(
             (application_id, repo_id, wt_hash),
         ).fetchall()
     }
-    curr_files = {k: v.sha256 for k, v in staging.fingerprints.items()}
+    curr_files = {_normalize_rel_path(k): v.sha256 for k, v in staging.fingerprints.items()}
     changed_or_deleted_rel = {
         rel
         for rel, sha in prev_files.items()
@@ -308,12 +336,8 @@ def sync_repository_worktree(
         changed_entity_ids: list[str] = []
         for row in existing_entities:
             if row["lifecycle_status"] == "ACTIVE":
-                # summary stores source_file for CodeSymbol
-                if any(
-                    rel in (row["summary"] or "")
-                    for rel in changed_or_deleted_rel
-                    if rel not in failed_sources_set
-                ):
+                ent_rel = _normalize_rel_path(row["summary"] or "", staging.staging_dir)
+                if ent_rel in changed_or_deleted_rel and ent_rel not in failed_sources_set:
                     changed_entity_ids.append(row["id"])
 
         # 2. Execute PRE-ARCHIVAL Staleness CTE
@@ -329,9 +353,9 @@ def sync_repository_worktree(
         # 3. Upsert / re-activate projected CodeSymbol entities from build() output
         for node in worker_out["nodes"]:
             raw_id = node["id"]
-            src_file = str(node.get("source_file", ""))
-            # Never overwrite entities from failed_sources
-            if any(fs and fs in src_file for fs in failed_sources_set):
+            src_file = _normalize_rel_path(str(node.get("source_file", "")), staging.staging_dir)
+            # Never overwrite entities from failed_sources (exact normalized relative path match)
+            if src_file in failed_sources_set:
                 continue
             label = str(node.get("label") or raw_id)
             canonical_key = f"{src_file}::{raw_id}"
@@ -402,7 +426,6 @@ def sync_repository_worktree(
                     (rel_id, application_id, repo_id, wt_hash, src_ent, dst_ent, rel_type, snapshot_id),
                 )
             else:
-                # Re-emerge archived tombstone or refresh active relation
                 conn.execute(
                     """
                     UPDATE relations
@@ -413,14 +436,14 @@ def sync_repository_worktree(
                     (snapshot_id, existing_rel["id"]),
                 )
 
-        # 5. Soft-archive disappeared CodeSymbol entities & relations (protecting failed_sources!)
+        # 5. Soft-archive disappeared CodeSymbol entities & relations (protecting failed_sources on BOTH endpoints!)
         for row in existing_entities:
             if row["lifecycle_status"] != "ACTIVE":
                 continue
             if row["id"] in new_active_entity_ids:
                 continue
-            # Protect failed_sources from archival
-            if any(fs and fs in (row["summary"] or "") for fs in failed_sources_set):
+            ent_rel = _normalize_rel_path(row["summary"] or "", staging.staging_dir)
+            if ent_rel in failed_sources_set:
                 continue
             conn.execute(
                 """
@@ -433,9 +456,11 @@ def sync_repository_worktree(
 
         active_rels = conn.execute(
             """
-            SELECT r.id, r.source_entity_id, r.target_entity_id, r.relation_type, e.summary AS src_summary
+            SELECT r.id, r.source_entity_id, r.target_entity_id, r.relation_type,
+                   es.summary AS src_summary, et.summary AS dst_summary
             FROM relations r
-            JOIN entities e ON e.id = r.source_entity_id
+            JOIN entities es ON es.id = r.source_entity_id
+            JOIN entities et ON et.id = r.target_entity_id
             WHERE r.application_id = ? AND r.repo_id = ? AND r.worktree_path_hash = ?
               AND r.lifecycle_status = 'ACTIVE'
             """,
@@ -445,7 +470,9 @@ def sync_repository_worktree(
             rkey = (rrow["source_entity_id"], rrow["target_entity_id"], rrow["relation_type"])
             if rkey in new_active_relation_keys:
                 continue
-            if any(fs and fs in (rrow["src_summary"] or "") for fs in failed_sources_set):
+            src_rel = _normalize_rel_path(rrow["src_summary"] or "", staging.staging_dir)
+            dst_rel = _normalize_rel_path(rrow["dst_summary"] or "", staging.staging_dir)
+            if src_rel in failed_sources_set or dst_rel in failed_sources_set:
                 continue
             conn.execute(
                 """
@@ -458,9 +485,10 @@ def sync_repository_worktree(
 
         # 6. Update repo_files table
         for rel_path, fp in staging.fingerprints.items():
-            if rel_path in failed_sources_set:
+            norm_rel = _normalize_rel_path(rel_path)
+            if norm_rel in failed_sources_set:
                 continue
-            file_id = _stable_id("file", application_id, repo_id, wt_hash, rel_path)
+            file_id = _stable_id("file", application_id, repo_id, wt_hash, norm_rel)
             conn.execute(
                 """
                 INSERT INTO repo_files(id, application_id, repo_id, worktree_path_hash, rel_path, content_sha256, last_snapshot_id, lifecycle_status)
@@ -468,7 +496,7 @@ def sync_repository_worktree(
                 ON CONFLICT(application_id, repo_id, worktree_path_hash, rel_path)
                 DO UPDATE SET content_sha256 = excluded.content_sha256, last_snapshot_id = excluded.last_snapshot_id, lifecycle_status = 'ACTIVE'
                 """,
-                (file_id, application_id, repo_id, wt_hash, rel_path, fp.sha256, snapshot_id),
+                (file_id, application_id, repo_id, wt_hash, norm_rel, fp.sha256, snapshot_id),
             )
         for rel_path in prev_files:
             if rel_path not in curr_files and rel_path not in failed_sources_set:

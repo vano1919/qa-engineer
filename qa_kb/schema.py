@@ -249,6 +249,22 @@ DDL_STATEMENTS: list[str] = [
         END;
     END
     """,
+    # --- repo_snapshots Scope Validation (INSERT) + Immutability (UPDATE) ---
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_repo_snapshots_scope_check_ins
+    BEFORE INSERT ON repo_snapshots
+    BEGIN
+        SELECT CASE
+            WHEN NOT EXISTS (
+                SELECT 1 FROM repositories r
+                WHERE r.id = NEW.repo_id
+                  AND r.application_id = NEW.application_id
+                  AND r.worktree_path_hash IS NEW.worktree_path_hash
+            )
+            THEN RAISE(ABORT, 'repo_snapshots repo/worktree scope mismatch')
+        END;
+    END
+    """,
     """
     CREATE TRIGGER IF NOT EXISTS trg_repo_snapshots_scope_immutable
     BEFORE UPDATE ON repo_snapshots
@@ -261,6 +277,30 @@ DDL_STATEMENTS: list[str] = [
         END;
     END
     """,
+    # --- repo_files Scope & Snapshot Validation (INSERT & UPDATE) ---
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_repo_files_scope_check_ins
+    BEFORE INSERT ON repo_files
+    BEGIN
+        SELECT CASE
+            WHEN NOT EXISTS (
+                SELECT 1 FROM repositories r
+                WHERE r.id = NEW.repo_id
+                  AND r.application_id = NEW.application_id
+                  AND r.worktree_path_hash IS NEW.worktree_path_hash
+            )
+            THEN RAISE(ABORT, 'repo_files repo/worktree scope mismatch')
+            WHEN NEW.last_snapshot_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM repo_snapshots s
+                WHERE s.id = NEW.last_snapshot_id
+                  AND s.application_id = NEW.application_id
+                  AND s.repo_id = NEW.repo_id
+                  AND s.worktree_path_hash IS NEW.worktree_path_hash
+            )
+            THEN RAISE(ABORT, 'repo_files last_snapshot_id scope mismatch')
+        END;
+    END
+    """,
     """
     CREATE TRIGGER IF NOT EXISTS trg_repo_files_scope_immutable
     BEFORE UPDATE ON repo_files
@@ -270,22 +310,18 @@ DDL_STATEMENTS: list[str] = [
               OR NEW.repo_id IS NOT OLD.repo_id
               OR NEW.worktree_path_hash IS NOT OLD.worktree_path_hash
             THEN RAISE(ABORT, 'repo_files scope columns are immutable')
+            WHEN NEW.last_snapshot_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM repo_snapshots s
+                WHERE s.id = NEW.last_snapshot_id
+                  AND s.application_id = NEW.application_id
+                  AND s.repo_id = NEW.repo_id
+                  AND s.worktree_path_hash IS NEW.worktree_path_hash
+            )
+            THEN RAISE(ABORT, 'repo_files last_snapshot_id scope mismatch')
         END;
     END
     """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_entities_scope_immutable
-    BEFORE UPDATE ON entities
-    BEGIN
-        SELECT CASE
-            WHEN NEW.application_id IS NOT OLD.application_id
-              OR NEW.repo_id IS NOT OLD.repo_id
-              OR NEW.worktree_path_hash IS NOT OLD.worktree_path_hash
-            THEN RAISE(ABORT, 'entities scope columns are immutable')
-        END;
-    END
-    """,
-    # --- Entities Scope Validation (INSERT) ---
+    # --- Entities Scope & Snapshot Validation (INSERT & UPDATE) ---
     """
     CREATE TRIGGER IF NOT EXISTS trg_entities_scope_check_ins
     BEFORE INSERT ON entities
@@ -300,6 +336,42 @@ DDL_STATEMENTS: list[str] = [
                   AND r.worktree_path_hash IS NEW.worktree_path_hash
             )
             THEN RAISE(ABORT, 'entity repo/worktree scope mismatch')
+            WHEN NEW.last_snapshot_id IS NOT NULL AND (
+                NEW.repo_id IS NULL
+                OR NEW.worktree_path_hash IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM repo_snapshots s
+                    WHERE s.id = NEW.last_snapshot_id
+                      AND s.application_id = NEW.application_id
+                      AND s.repo_id IS NEW.repo_id
+                      AND s.worktree_path_hash IS NEW.worktree_path_hash
+                )
+            )
+            THEN RAISE(ABORT, 'entity last_snapshot_id scope mismatch')
+        END;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_entities_scope_immutable
+    BEFORE UPDATE ON entities
+    BEGIN
+        SELECT CASE
+            WHEN NEW.application_id IS NOT OLD.application_id
+              OR NEW.repo_id IS NOT OLD.repo_id
+              OR NEW.worktree_path_hash IS NOT OLD.worktree_path_hash
+            THEN RAISE(ABORT, 'entities scope columns are immutable')
+            WHEN NEW.last_snapshot_id IS NOT NULL AND (
+                NEW.repo_id IS NULL
+                OR NEW.worktree_path_hash IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM repo_snapshots s
+                    WHERE s.id = NEW.last_snapshot_id
+                      AND s.application_id = NEW.application_id
+                      AND s.repo_id IS NEW.repo_id
+                      AND s.worktree_path_hash IS NEW.worktree_path_hash
+                )
+            )
+            THEN RAISE(ABORT, 'entity last_snapshot_id scope mismatch')
         END;
     END
     """,
@@ -341,6 +413,25 @@ DDL_STATEMENTS: list[str] = [
         SELECT CASE
             WHEN NEW.repo_id IS NULL AND NEW.worktree_path_hash IS NOT NULL
             THEN RAISE(ABORT, 'relation worktree_path_hash requires repo_id')
+            WHEN NEW.repo_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM repositories r
+                WHERE r.id = NEW.repo_id
+                  AND r.application_id = NEW.application_id
+                  AND r.worktree_path_hash IS NEW.worktree_path_hash
+            )
+            THEN RAISE(ABORT, 'relation repo/worktree scope mismatch')
+            WHEN NEW.last_snapshot_id IS NOT NULL AND (
+                NEW.repo_id IS NULL
+                OR NEW.worktree_path_hash IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM repo_snapshots s
+                    WHERE s.id = NEW.last_snapshot_id
+                      AND s.application_id = NEW.application_id
+                      AND s.repo_id IS NEW.repo_id
+                      AND s.worktree_path_hash IS NEW.worktree_path_hash
+                )
+            )
+            THEN RAISE(ABORT, 'relation last_snapshot_id scope mismatch')
             WHEN NOT EXISTS (
                 SELECT 1 FROM entities s
                 WHERE s.id = NEW.source_entity_id
@@ -395,6 +486,18 @@ DDL_STATEMENTS: list[str] = [
               OR NEW.source_entity_id IS NOT OLD.source_entity_id
               OR NEW.target_entity_id IS NOT OLD.target_entity_id
             THEN RAISE(ABORT, 'relations scope and endpoint columns are immutable')
+            WHEN NEW.last_snapshot_id IS NOT NULL AND (
+                NEW.repo_id IS NULL
+                OR NEW.worktree_path_hash IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM repo_snapshots s
+                    WHERE s.id = NEW.last_snapshot_id
+                      AND s.application_id = NEW.application_id
+                      AND s.repo_id IS NEW.repo_id
+                      AND s.worktree_path_hash IS NEW.worktree_path_hash
+                )
+            )
+            THEN RAISE(ABORT, 'relation last_snapshot_id scope mismatch')
         END;
     END
     """,

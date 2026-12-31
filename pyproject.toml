@@ -9,6 +9,12 @@ description = "Personal AI QA Engineer — Local Claude Code Plugin (Vertical Sl
 requires-python = ">=3.11.5,<3.15"
 license = { text = "MIT" }
 
+[project.optional-dependencies]
+dev = [
+    "graphifyy==0.9.138",
+    "pytest>=8.0",
+]
+
 [project.scripts]
 qa-kb = "qa_kb.cli:main"
 qa-kb-hook = "qa_kb.hooks_runtime:main"

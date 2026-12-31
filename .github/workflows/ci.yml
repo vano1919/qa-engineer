@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies and package
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "graphifyy==0.9.138" "pytest>=8.0"
+          .venv/bin/python -m pip install --no-deps -e .
+
+      - name: Run full test suite (pass 1)
+        env:
+          QA_KB_VENV_ROOT: ${{ github.workspace }}/.venv
+        run: .venv/bin/pytest -v tests/
+
+      - name: Run full test suite (pass 2 - consecutive determinism check)
+        env:
+          QA_KB_VENV_ROOT: ${{ github.workspace }}/.venv
+        run: .venv/bin/pytest -v tests/

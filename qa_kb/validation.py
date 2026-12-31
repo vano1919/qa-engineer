@@ -1,4 +1,4 @@
-"""Cross-platform path validation, per-component lstat() symlink protection, and manifest hashing."""
+"""Cross-platform path validation, per-component lstat() symlink protection, and manifest/staging hashing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ import os
 import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+
+PINNED_GRAPHIFYY_VERSION = "0.9.138"
+PINNED_GRAPHIFYY_WHEEL_SHA256 = "33310a5bde55e0439ba207f879025b67c2c6353670a2e963d409441ba8d0423b"
+PINNED_GRAPHIFYY_SDIST_SHA256 = "333264daaa726ad95a01fd806bf48b0ab29f255d4674e9b5f51f159e786b36f5"
 
 
 def validate_relative_tracked_path(rel: str) -> tuple[str, ...]:
@@ -91,6 +95,25 @@ def verify_no_symlink_components(
     return current
 
 
+def compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_wheel_sha256(artifact_path: Path) -> str:
+    """Verify downloaded graphifyy==0.9.138 wheel or sdist matches pinned PyPI SHA-256."""
+    actual = compute_file_sha256(artifact_path)
+    allowed = {PINNED_GRAPHIFYY_WHEEL_SHA256, PINNED_GRAPHIFYY_SDIST_SHA256}
+    if actual not in allowed:
+        raise RuntimeError(
+            f"Pinned graphifyy=={PINNED_GRAPHIFYY_VERSION} artifact SHA-256 mismatch: {actual}"
+        )
+    return actual
+
+
 def compute_manifest_sha256(payload: dict[str, Any]) -> str:
     """Deterministic SHA-256 of staging manifest fields (excluding manifest_sha256 itself)."""
     filtered = {k: v for k, v in payload.items() if k != "manifest_sha256"}
@@ -107,3 +130,53 @@ def verify_manifest_integrity(manifest: dict[str, Any]) -> None:
         raise RuntimeError(
             f"Staging manifest SHA-256 mismatch: expected {expected}, got {actual}"
         )
+
+
+def verify_staging_content_hashes(staging_dir: Path, manifest: dict[str, Any]) -> int:
+    """Verify every manifest file_hashes entry matches on-disk staged file SHA-256 (symlink-safe).
+
+    Also rejects any unexpected regular files added inside staging_dir outside `.git/`.
+    Returns the number of verified staged files.
+    """
+    file_hashes = manifest.get("file_hashes")
+    if not isinstance(file_hashes, dict):
+        raise RuntimeError("Missing or malformed file_hashes in staging manifest")
+
+    staging_resolved = staging_dir.resolve()
+    verified_rels: set[str] = set()
+
+    for rel_path, expected_sha in file_hashes.items():
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            raise RuntimeError(f"Malformed SHA-256 for staged file {rel_path!r}")
+        verified_path = verify_no_symlink_components(
+            staging_resolved, rel_path, require_regular_file=True
+        )
+        if verified_path is None:
+            raise RuntimeError(f"Staged file missing or not regular: {rel_path}")
+        actual_sha = compute_file_sha256(verified_path)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"Staging tamper detected for {rel_path}: expected {expected_sha}, got {actual_sha}"
+            )
+        verified_rels.add(rel_path)
+
+    # Ensure no extra regular files or symlinks were injected outside .git/
+    for dirpath, dirnames, filenames in os.walk(staging_resolved, followlinks=False):
+        current_dir = Path(dirpath)
+        rel_dir = current_dir.relative_to(staging_resolved)
+        if str(rel_dir) == ".":
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+        for dname in dirnames:
+            dpath = current_dir / dname
+            if stat.S_ISLNK(os.lstat(dpath).st_mode):
+                raise RuntimeError(f"Symlink component rejected in staging path: {dpath}")
+        for fname in filenames:
+            fpath = current_dir / fname
+            st = os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError(f"Symlink component rejected in staging path: {fpath}")
+            rel = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
+            if rel not in verified_rels:
+                raise RuntimeError(f"Unexpected file in staging_dir not in manifest: {rel}")
+
+    return len(verified_rels)

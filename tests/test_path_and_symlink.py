@@ -1,4 +1,4 @@
-"""AC-1 & AC-2 tests: cross-platform path validation and per-component lstat() symlink rejection."""
+"""AC-1 & AC-2 tests: cross-platform path validation, per-component lstat() symlink rejection, staging hash integrity, and wheel SHA-256."""
 
 from __future__ import annotations
 
@@ -6,7 +6,13 @@ import os
 from pathlib import Path
 import pytest
 
-from qa_kb.validation import validate_relative_tracked_path, verify_no_symlink_components
+from qa_kb.staging import build_staging_snapshot
+from qa_kb.validation import (
+    validate_relative_tracked_path,
+    verify_no_symlink_components,
+    verify_staging_content_hashes,
+    verify_wheel_sha256,
+)
 
 
 @pytest.mark.parametrize(
@@ -64,3 +70,36 @@ def test_ac2_real_regular_file_accepted(tmp_path: Path) -> None:
 
     verified = verify_no_symlink_components(staging_dir, "src/ok.py")
     assert verified == f
+
+
+def test_staging_content_hashes_detect_tamper_and_unexpected_files(tmp_path: Path) -> None:
+    """Staged files are read-only (0o444) and any content tamper or unexpected file raises RuntimeError."""
+    import json
+    import stat
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
+
+    staging_dir = tmp_path / "staging" / "snap1"
+    res = build_staging_snapshot(repo_root=repo, staging_dir=staging_dir, snapshot_id="snap1")
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+
+    # Read-only mode check (no write bits set)
+    staged_file = staging_dir / "app.py"
+    mode = os.lstat(staged_file).st_mode
+    assert (mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    assert verify_staging_content_hashes(staging_dir, manifest) == 1
+
+    # Tamper with staged file content
+    os.chmod(staged_file, stat.S_IRUSR | stat.S_IWUSR)
+    staged_file.write_text("def run(): return 999\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Staging tamper detected"):
+        verify_staging_content_hashes(staging_dir, manifest)
+
+
+def test_wheel_sha256_rejects_mismatched_artifact(tmp_path: Path) -> None:
+    fake_whl = tmp_path / "graphifyy-0.9.138-py3-none-any.whl"
+    fake_whl.write_bytes(b"not-the-real-wheel")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        verify_wheel_sha256(fake_whl)

@@ -8,9 +8,14 @@ helpers by explicit file path only from the verified plugin root.
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
+import hashlib
+import hmac
 import importlib
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
 import re
@@ -31,12 +36,53 @@ def _load_validation_module(qa_kb_root: Path):
     return mod
 
 
+def _verify_graphifyy_record_hashes() -> int:
+    """Verify installed graphifyy==0.9.138 distribution files against RECORD SHA-256 hashes."""
+    dist = importlib.metadata.distribution("graphifyy")
+    record_text = dist.read_text("RECORD")
+    if not record_text:
+        raise RuntimeError("Missing RECORD metadata for graphifyy distribution")
+
+    verified_count = 0
+    verified_graphify_py = 0
+    reader = csv.reader(io.StringIO(record_text))
+    for row in reader:
+        if not row or len(row) < 2:
+            continue
+        rel_path, hash_spec = row[0], row[1]
+        if not hash_spec:
+            continue
+        if not hash_spec.startswith("sha256="):
+            raise RuntimeError(f"Unsupported RECORD hash algorithm for {rel_path}: {hash_spec}")
+        b64_digest = hash_spec[len("sha256="):]
+        # Pad base64url digest to multiple of 4
+        padded = b64_digest + "=" * (-len(b64_digest) % 4)
+        expected_digest = base64.urlsafe_b64decode(padded)
+
+        file_path = Path(dist.locate_file(rel_path))
+        if not file_path.is_file():
+            raise RuntimeError(f"Missing graphifyy RECORD file: {rel_path}")
+        actual_digest = hashlib.sha256(file_path.read_bytes()).digest()
+        if not hmac.compare_digest(actual_digest, expected_digest):
+            raise RuntimeError(f"Tampered graphifyy distribution file detected via RECORD: {rel_path}")
+        verified_count += 1
+        if rel_path.startswith("graphify/") and rel_path.endswith(".py"):
+            verified_graphify_py += 1
+
+    if verified_graphify_py == 0:
+        raise RuntimeError("No graphify/*.py files verified in RECORD metadata")
+    return verified_count
+
+
 def _bounded_ancestors(start: Path, boundary: Path) -> list[Path]:
-    """Return [start, start.parent, ...] strictly clamped to boundary (inclusive)."""
+    """Return [start, start.parent, ...] strictly clamped to boundary (inclusive) without resolving outside boundary."""
+    abs_start = Path(os.path.abspath(start))
+    if not abs_start.is_relative_to(boundary):
+        return []
     try:
-        cur = start.resolve()
+        cur = abs_start.resolve()
     except OSError:
-        cur = start.absolute()
+        return []
     if not cur.is_relative_to(boundary):
         return []
     out: list[Path] = []
@@ -49,31 +95,42 @@ def _bounded_ancestors(start: Path, boundary: Path) -> list[Path]:
 
 
 def _patch_all_graphify_bindings(orig_fn: Any, wrapped_fn: Any, fn_name: str) -> int:
-    """Rebind EVERY live reference to orig_fn across all loaded graphify.* modules."""
+    """Rebind EVERY live reference (including aliases under any attribute name) across all loaded graphify.* modules."""
     setattr(wrapped_fn, "__qa_kb_bounded__", True)
     count = 0
     for mod_name, mod in list(sys.modules.items()):
         if mod is None or not (mod_name == "graphify" or mod_name.startswith("graphify.")):
             continue
-        if getattr(mod, fn_name, None) is orig_fn:
-            setattr(mod, fn_name, wrapped_fn)
-            count += 1
+        try:
+            mod_vars = list(vars(mod).items())
+        except TypeError:
+            continue
+        for attr_name, val in mod_vars:
+            if val is orig_fn:
+                setattr(mod, attr_name, wrapped_fn)
+                count += 1
     if count == 0:
         raise RuntimeError(f"Failed to bind wrapper for {fn_name}: zero live module references")
     return count
 
 
 def _verify_all_bindings_patched(orig_fn: Any, wrapped_fn: Any, fn_name: str) -> None:
-    """Fail-closed check: zero stale references to orig_fn remain in any graphify.* module."""
+    """Fail-closed check: zero stale references (including aliases) to orig_fn remain in any graphify.* module."""
     found_wrapped = 0
     for mod_name, mod in list(sys.modules.items()):
         if mod is None or not (mod_name == "graphify" or mod_name.startswith("graphify.")):
             continue
-        val = getattr(mod, fn_name, None)
-        if val is orig_fn:
-            raise RuntimeError(f"Stale unbound reference to {fn_name} in {mod_name}")
-        if val is wrapped_fn:
-            found_wrapped += 1
+        try:
+            mod_vars = list(vars(mod).items())
+        except TypeError:
+            continue
+        for attr_name, val in mod_vars:
+            if val is orig_fn:
+                raise RuntimeError(
+                    f"Stale unbound reference to {fn_name} in {mod_name}.{attr_name}"
+                )
+            if val is wrapped_fn:
+                found_wrapped += 1
     if found_wrapped == 0 or not getattr(wrapped_fn, "__qa_kb_bounded__", False):
         raise RuntimeError(f"Wrapper verification failed for {fn_name}")
 
@@ -97,7 +154,10 @@ def install_staging_boundaries(
 
     # Pre-validate tracked_rel_paths using per-component lstat() BEFORE _path_identity()
     def _build_tracked_keys(root: Path) -> tuple[set[str], set[str]]:
-        root_resolved = root.resolve()
+        abs_root = Path(os.path.abspath(root))
+        if not abs_root.is_relative_to(boundary):
+            return set(), set()
+        root_resolved = abs_root.resolve()
         if not root_resolved.is_relative_to(boundary):
             return set(), set()
         tracked_files: set[str] = set()
@@ -161,7 +221,7 @@ def install_staging_boundaries(
             if (candidate / "package.json").is_file() or (candidate / "pnpm-workspace.yaml").is_file():
                 return candidate
         vcs = detect_mod._find_vcs_root(start_dir)
-        if vcs is not None and vcs.resolve().is_relative_to(boundary):
+        if vcs is not None and Path(os.path.abspath(vcs)).is_relative_to(boundary):
             return vcs
         return ancestors[0] if ancestors else boundary
 
@@ -194,10 +254,15 @@ def install_staging_boundaries(
         path = Path(source_file)
         if not path.is_absolute():
             path = root / path
+        abs_dir = Path(os.path.abspath(path)).parent
+        if not abs_dir.is_relative_to(boundary):
+            return None
         try:
-            directory = path.resolve().parent
+            directory = abs_dir.resolve()
         except OSError:
-            directory = path.absolute().parent
+            return None
+        if not directory.is_relative_to(boundary):
+            return None
 
         module_dir: Path | None = None
         module_path: str | None = None
@@ -252,7 +317,10 @@ def install_staging_boundaries(
     orig_infer_scan_root_namespace = res_mod._infer_scan_root_namespace
 
     def bounded_infer_scan_root_namespace(root: Path) -> str:
-        cur = root.resolve()
+        abs_root = Path(os.path.abspath(root))
+        if not abs_root.is_relative_to(boundary):
+            return ""
+        cur = abs_root.resolve()
         if cur == boundary or not cur.is_relative_to(boundary):
             return ""
         parts = [cur.name]
@@ -376,7 +444,7 @@ def install_audit_hook(
     rw_roots: list[Path],
     ro_roots: list[Path],
 ) -> dict[str, Any]:
-    """Install defense-in-depth sys.addaudithook (open, os.scandir, os.listdir, subprocess.Popen)."""
+    """Install fail-closed defense-in-depth sys.addaudithook (open, os.scandir, os.listdir, subprocess.Popen)."""
     resolved_rw = [p.resolve() for p in rw_roots]
     resolved_ro = [p.resolve() for p in ro_roots]
     state: dict[str, Any] = {
@@ -409,8 +477,10 @@ def install_audit_hook(
             try:
                 p = Path(os.fsdecode(raw_path))
                 target = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
-            except Exception:
-                return
+            except Exception as exc:
+                msg = f"Audit violation ({event} unresolvable path {raw_path!r}): {exc}"
+                state["violations"].append(msg)
+                raise RuntimeError(msg) from exc
 
             mode = str(args[1]) if (event == "open" and len(args) > 1 and args[1] is not None) else "r"
             is_write = any(ch in mode for ch in ("w", "a", "x", "+"))
@@ -482,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(
             f"graphifyy version mismatch: {actual_version} != {PINNED_VERSION}"
         )
+    record_files_verified = _verify_graphifyy_record_hashes()
 
     import graphify
     from graphify.build import build
@@ -505,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
             f"Graphify cache_dir mismatch: {actual_ast_cache} not rooted at {expected_ast_cache_root}"
         )
 
-    # --- Verify Staging Manifest Integrity ---
+    # --- Verify Staging Manifest & Pre-Extraction Content Hashes ---
     validation_mod = _load_validation_module(qa_kb_root)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     validation_mod.verify_manifest_integrity(manifest)
@@ -516,22 +587,28 @@ def main(argv: list[str] | None = None) -> int:
         tracked_rel_paths=tracked_rel_paths,
         validation_mod=validation_mod,
     )
+    pre_verified_count = validation_mod.verify_staging_content_hashes(staging_dir, manifest)
 
-    # --- Install Audit Hook ---
-    ro_roots = [
+    # --- Install Tightened Read-Only / Read-Write Audit Hook (staging_dir is RO!) ---
+    ro_roots: list[Path] = [
+        staging_dir,
         venv_root,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        qa_kb_root,
-        Path("/usr"),
-        Path("/lib"),
-        Path("/lib64"),
-        Path("/etc"),
-        Path("/dev"),
-        Path("/proc"),
+        Path(sys.base_exec_prefix),
     ]
+    if os.name != "nt":
+        ro_roots.extend(
+            [
+                Path("/lib"),
+                Path("/lib64"),
+                Path("/usr/lib"),
+                Path("/usr/lib64"),
+                Path("/etc/ld.so.cache"),
+                Path("/dev/null"),
+            ]
+        )
     rw_roots = [
-        staging_dir,
         isolated_cache,
         isolated_tmp,
         isolated_home,
@@ -580,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         audit_state["active"] = False
 
+    # --- Post-Extraction Staging Immutability Verification ---
+    post_verified_count = validation_mod.verify_staging_content_hashes(staging_dir, manifest)
+
     # Project ONLY build() output (never raw extract() edges)
     projected_nodes = []
     for node_id, attrs in graph.nodes(data=True):
@@ -595,6 +675,9 @@ def main(argv: list[str] | None = None) -> int:
         "provenance": {
             "python_executable": str(Path(sys.executable).resolve()),
             "graphifyy_version": actual_version,
+            "record_files_verified": record_files_verified,
+            "staging_files_verified_pre": pre_verified_count,
+            "staging_files_verified_post": post_verified_count,
             "graphify_file": str(Path(graphify.__file__).resolve()),
             "cwd": str(Path.cwd().resolve()),
             "home": str(Path.home().resolve()),

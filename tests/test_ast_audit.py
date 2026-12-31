@@ -1,12 +1,10 @@
-"""AC-4 tests: Static AST audit on real installed graphifyy==0.9.138 wheel + negative unguarded probe test."""
+"""AC-4 tests: Static AST audit on real installed graphifyy==0.9.138 wheel + negative unguarded probe tests."""
 
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 
 from qa_kb.ast_audit import (
-    WRAPPED_ANCESTOR_HELPERS,
     _is_fs_ancestor_loop,
     _loop_guards_probes,
     audit_graphify_package,
@@ -28,7 +26,6 @@ def test_ac4_real_graphify_09138_ast_audit() -> None:
     assert "_find_vcs_root" in wrapped_names
     assert "_pascal_project_root" in wrapped_names
     assert "_xaml_project_root" in wrapped_names
-    # Verify already-bounded helpers are explicitly verified as ROOT_BOUNDED
     assert "_find_theme_root" in wrapped_names
     assert "_resolve_lua_import_target" in wrapped_names
     assert "_repoint_python_sys_path_imports" in bounded_names
@@ -50,6 +47,38 @@ def bad_walker(start, root):
     loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For))
     assert _is_fs_ancestor_loop(loop) is True
     assert _loop_guards_probes(loop) is False
+
+
+def test_ac4_while_root_truthiness_is_rejected() -> None:
+    """Negative check: `while root:` without an actual boundary comparison MUST NOT pass."""
+    bad_code = """
+def bad_while_root(cur, root):
+    while root:
+        if (cur / "secret.json").is_file():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+"""
+    tree = ast.parse(bad_code)
+    loop = next(n for n in ast.walk(tree) if isinstance(n, ast.While))
+    assert _is_fs_ancestor_loop(loop) is True
+    assert _loop_guards_probes(loop) is False
+
+
+def test_ac4_while_explicit_comparison_is_accepted() -> None:
+    """Positive check: `while cur != root:` with explicit boundary comparison passes."""
+    good_code = """
+def good_while_cmp(cur, root):
+    while cur != root:
+        if (cur / "ok.json").is_file():
+            return cur
+        cur = cur.parent
+"""
+    tree = ast.parse(good_code)
+    loop = next(n for n in ast.walk(tree) if isinstance(n, ast.While))
+    assert _is_fs_ancestor_loop(loop) is True
+    assert _loop_guards_probes(loop) is True
 
 
 def test_ac4_guarded_probe_after_relative_to_is_accepted() -> None:

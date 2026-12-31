@@ -1,8 +1,10 @@
-"""Vertical Slice 1 full E2E test: CLI init -> sync -> query -> fts-check -> hooks -> purge."""
+"""Vertical Slice 1 full E2E test: plugin manifest/hooks check + CLI init -> sync -> query -> fts-check -> hooks -> purge."""
 
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 from qa_kb.cli import main as cli_main
@@ -14,8 +16,24 @@ from qa_kb.hooks_runtime import (
 )
 from qa_kb.paths import AppStoragePaths
 
-QA_KB_ROOT = Path("/tmp/qa-engineer")
-VENV_ROOT = Path("/tmp/qa-engineer-venv")
+QA_KB_ROOT = Path(__file__).resolve().parent.parent
+VENV_ROOT = Path(os.environ.get("QA_KB_VENV_ROOT", sys.prefix))
+
+
+def test_vs1_plugin_manifest_references_valid_hooks_json() -> None:
+    """Verify `.claude-plugin/plugin.json` points to an existing, valid `hooks/hooks.json`."""
+    plugin_json = QA_KB_ROOT / ".claude-plugin" / "plugin.json"
+    assert plugin_json.is_file()
+    manifest = json.loads(plugin_json.read_text(encoding="utf-8"))
+    hooks_rel = manifest["hooks"]
+    hooks_path = (QA_KB_ROOT / hooks_rel).resolve()
+    assert hooks_path.is_file(), f"Missing hooks config referenced by plugin.json: {hooks_path}"
+
+    hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+    hooks = hooks_cfg["hooks"]
+    for required_event in ("PreToolUse", "SessionStart", "CwdChanged", "DirectoryAdded", "FileChanged"):
+        assert required_event in hooks
+        assert len(hooks[required_event]) >= 1
 
 
 def test_vs1_full_e2e_cli_and_hooks(tmp_path: Path, capsys) -> None:
